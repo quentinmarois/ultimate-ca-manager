@@ -800,9 +800,8 @@ def is_member_of_group(config, sam_account_name, group):
     look like one (see ``_looks_like_dn``).
 
     Uses AD's ``LDAP_MATCHING_RULE_IN_CHAIN`` (``:1.2.840.113556.1.4.1941:``)
-    on ``memberOf`` so nested group membership counts, matching how a real
-    ADCS Enroll ACL evaluates a principal's full token group list rather
-    than only direct membership.
+    on ``memberOf`` so nested group membership counts. If that misses, also
+    check the primary group (absent from ``memberOf``) and its parents.
 
     Fails closed to ``False`` -- connector not configured/disabled, group not
     found, or account not found/not a member -- and to the falsy ``UNREACHABLE``
@@ -810,7 +809,7 @@ def is_member_of_group(config, sam_account_name, group):
     Never raises. Callers must treat either as "deny", never "skip the check":
     this is a security gate.
     """
-    from ldap3.utils.conv import escape_filter_chars
+    from ldap3.utils.conv import escape_bytes, escape_filter_chars
 
     if not sam_account_name or not group:
         return False
@@ -851,6 +850,32 @@ def is_member_of_group(config, sam_account_name, group):
                           f'(&(sAMAccountName={safe_sam})'
                           f'(memberOf:1.2.840.113556.1.4.1941:={safe_group_dn}))',
                           ['sAMAccountName'])
+        if entries is UNREACHABLE or entries:
+            return entries if entries is UNREACHABLE else True
+
+        entries = _search(conn, config.base_dn, f'(sAMAccountName={safe_sam})',
+                          ['objectSid', 'primaryGroupID'])
+        entry = _single_entry(entries, sam_account_name)
+        if entry is None or entry is UNREACHABLE:
+            return entry if entry is UNREACHABLE else False
+        # Use the account's own domain SID, never a hard-coded well-known RID.
+        sid = _sid_bytes_to_string(entry.objectSid.raw_values[0])
+        domain = sid_domain(sid)
+        rid = int(str(entry.primaryGroupID.value))
+        if not domain or not 0 <= rid < 2 ** 32:
+            return UNREACHABLE
+        if getattr(config, 'domain_sid', None) and domain != config.domain_sid:
+            return UNREACHABLE
+        primary_sid = _sid_string_to_bytes(f'{domain}-{rid}')
+        if primary_sid is None:
+            return UNREACHABLE
+        # The primary group may lie outside an account-scoped base DN. Let AD
+        # compare DNs and traverse its parents, just as on the memberOf path.
+        entries = _search(conn, domain_head_dn(config.base_dn),
+                          f'(&(objectClass=group)(objectSid={escape_bytes(primary_sid)})'
+                          f'(|(distinguishedName={safe_group_dn})'
+                          f'(memberOf:1.2.840.113556.1.4.1941:={safe_group_dn})))',
+                          ['distinguishedName'])
         return entries if entries is UNREACHABLE else bool(entries)
     except Exception as e:
         logger.warning("AD Connector: group membership check failed: %s", e)
